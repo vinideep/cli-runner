@@ -293,6 +293,7 @@ powershell -ExecutionPolicy Bypass -File .\install-windows-service.ps1
 | `CLI_MAX_CONCURRENCY` | `5` | Maximum concurrent agent CLI processes. |
 | `CLI_WORKSPACE_DIR` | OS-specific | Base path for isolated scratch directories. |
 | `CLI_DEFAULT_TIMEOUT` | `1800` | Per-task execution timeout in seconds. |
+| `COMMANDCODE_SKIP_UPDATES` | `1` | Turns off Command Code's own update check, which can hang a run. Update the CLI by hand; set to an empty value to allow the check. |
 | `CMD_MAX_TURNS` | `10` | Maximum agent conversational turns (`--max-turns`). |
 | `CLI_MAX_OUTPUT_CHARS`| `1000000` | Truncation ceiling for subprocess stdout. |
 | `CLI_MODELS_CACHE_TTL` | `600` | Seconds `GET /models` caches a CLI's model list. |
