@@ -245,6 +245,96 @@ def test_concurrent_runs_use_isolated_workspace_dirs(tmp_path, monkeypatch):
     assert list(workspace.iterdir()) == []
 
 
+def _write_stub(path, body):
+    path.write_text("#!/usr/bin/env bash\n" + textwrap.dedent(body))
+    path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+    return str(path)
+
+
+def _runner_with_leftover(tmp_path, monkeypatch, after):
+    """A CLI that starts a helper process (like Command Code's update check) and
+    then runs `after`. Returns the reloaded module and the helper's pid file."""
+    pid_file = tmp_path / "helper.pid"
+    stub = _write_stub(tmp_path / "stub-helper", f"""\
+        sleep 12 >/dev/null 2>&1 &
+        echo $! > "{pid_file}"
+        {after}
+    """)
+    (tmp_path / "home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("CLI_TOKEN", "secret")
+    monkeypatch.setenv("CMD_BIN", stub)
+    monkeypatch.setenv("CLI_WORKSPACE_DIR", str(tmp_path / "ws"))
+    sys.modules.pop("main", None)
+    import main
+    return main, pid_file
+
+
+def _helper_is_gone(pid_file):
+    pid = int(pid_file.read_text())
+    for _ in range(40):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    os.kill(pid, 9)  # do not leave it behind when the test fails
+    return False
+
+
+@pytest.mark.parametrize("after,timeout,ok,error", [
+    ("sleep 12", 1, False, "CLI timed out after 1s"),
+    ("echo done", 30, True, None),
+])
+def test_run_leaves_no_helper_process_behind(tmp_path, monkeypatch, after, timeout, ok, error):
+    # 2026-12-24: 12 "npm view command-code" helpers kept the server's CPU busy for
+    # days, because a timeout stopped only the CLI itself.
+    main, pid_file = _runner_with_leftover(tmp_path, monkeypatch, after)
+    started = time.monotonic()
+    body = TestClient(main.app).post(
+        "/run", headers={"X-CLI-Token": "secret"},
+        json={"provider": "cmdcode", "prompt": "x", "timeout": timeout}).json()
+    assert (body["ok"], body["error"]) == (ok, error)
+    assert time.monotonic() - started < 8  # answers at the limit, not when the helper ends
+    assert _helper_is_gone(pid_file)
+
+
+def test_cancelled_job_leaves_no_helper_process_behind(tmp_path, monkeypatch):
+    main, pid_file = _runner_with_leftover(tmp_path, monkeypatch, "sleep 12")
+    headers = {"X-CLI-Token": "secret"}
+    with TestClient(main.app) as c:
+        job_id = c.post("/jobs", headers=headers, json={"provider": "cmdcode", "prompt": "x"}).json()["job_id"]
+        for _ in range(100):
+            if pid_file.exists() and pid_file.read_text().strip():
+                break
+            time.sleep(0.05)
+        c.delete(f"/jobs/{job_id}", headers=headers)
+        assert _helper_is_gone(pid_file)
+
+
+def test_oversized_stream_leaves_no_helper_process_behind(tmp_path, monkeypatch):
+    main, pid_file = _runner_with_leftover(tmp_path, monkeypatch, "echo too-long; sleep 12")
+    monkeypatch.setattr(main, "MAX_OUTPUT_CHARS", 3)
+    started = time.monotonic()
+    r = TestClient(main.app).post("/run/stream", headers={"X-CLI-Token": "secret"},
+                                  json={"provider": "cmdcode", "prompt": "x"})
+    assert "[TRUNCATED]" in r.text
+    assert time.monotonic() - started < 8
+    assert _helper_is_gone(pid_file)
+
+
+@pytest.mark.parametrize("set_by_owner,expected", [(None, "1"), ("", "")])
+def test_command_code_update_check_is_off_unless_the_owner_sets_it(tmp_path, monkeypatch, set_by_owner, expected):
+    # Its update check runs npm, which got stuck and took the prompt with it.
+    monkeypatch.setenv("COMMANDCODE_SKIP_UPDATES", set_by_owner or "")
+    if set_by_owner is None:
+        monkeypatch.delenv("COMMANDCODE_SKIP_UPDATES")
+    main, _ = _runner_with_leftover(tmp_path, monkeypatch, 'echo "skip=$COMMANDCODE_SKIP_UPDATES"')
+    body = TestClient(main.app).post("/run", headers={"X-CLI-Token": "secret"},
+                                     json={"provider": "cmdcode", "prompt": "x", "timeout": 30}).json()
+    assert body["response"] == f"skip={expected}"
+
+
 def test_isolated_home_directory_for_cmd(tmp_path, monkeypatch):
     fake_user_home = tmp_path / "user-home"
     fake_cmd_dir = fake_user_home / ".commandcode"

@@ -24,6 +24,7 @@ import platform
 import re
 import secrets
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -62,6 +63,11 @@ WORKSPACE_DIR = os.environ.get("CLI_WORKSPACE_DIR", _DEFAULT_WORKSPACE)
 CMD_BIN = os.environ.get("CMD_BIN", _DEFAULT_CMD_BIN)
 AGY_BIN = os.environ.get("AGY_BIN", DEFAULT_AGY_BIN)
 DEFAULT_TIMEOUT = int(os.environ.get("CLI_DEFAULT_TIMEOUT", "1800"))
+# Command Code checks for updates with npm on every start and can wait forever when
+# npm gets stuck (the likely cause of the 30-minute hangs on 21 and 24 Dec 2026).
+# The production service cannot write to /usr, so it could not update itself anyway:
+# update the CLI by hand. Set this to "" to allow the check again.
+os.environ.setdefault("COMMANDCODE_SKIP_UPDATES", "1")
 CMD_MAX_TURNS = os.environ.get("CMD_MAX_TURNS", "10")
 BIND_HOST = os.environ.get("CLI_BIND_HOST", "0.0.0.0")
 PORT = int(os.environ.get("CLI_PORT", "8899"))
@@ -98,6 +104,20 @@ _metrics: dict[str, Any] = {
 _active_processes: dict[str, asyncio.subprocess.Process] = {}
 _jobs: dict[str, dict] = {}
 _job_queue: asyncio.Queue[str] = asyncio.Queue()
+
+
+def _stop_tree(proc: Optional[asyncio.subprocess.Process]) -> None:
+    """Stop the CLI and everything it started. Each CLI runs in its own process
+    group, so helpers it left behind (npm, node) are stopped too."""
+    if proc is None:
+        return
+    try:
+        if IS_WINDOWS:
+            proc.kill()
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass  # nothing left to stop
 
 
 def _log(msg: str) -> None:
@@ -446,6 +466,7 @@ async def _execute_cli(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=sub_env,
+                start_new_session=True,
             )
             _active_processes[job_id] = proc
         except FileNotFoundError as e:
@@ -456,10 +477,7 @@ async def _execute_cli(
         try:
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=t_out)
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+            _stop_tree(proc)
             await proc.wait()
             latency_ms = int((time.monotonic() - started) * 1000)
             _record_metric(kind, "timeout", latency_ms / 1000.0, "timeout")
@@ -473,7 +491,7 @@ async def _execute_cli(
             }
     finally:
         _in_flight -= 1
-        _active_processes.pop(job_id, None)
+        _stop_tree(_active_processes.pop(job_id, None))
         _sem.release()
         shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -545,11 +563,12 @@ async def _list_models(kind: str) -> list[str]:
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
             )
             try:
                 stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=MODELS_LIST_TIMEOUT)
             except asyncio.TimeoutError:
-                proc.kill()
+                _stop_tree(proc)
                 await proc.wait()
                 stdout = b""
             if proc.returncode == 0:
@@ -755,6 +774,7 @@ async def run_stream(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 env=sub_env,
+                start_new_session=True,
             )
             _active_processes[stream_id] = proc
 
@@ -767,7 +787,7 @@ async def run_stream(
                 total_chars += len(text)
                 if total_chars > MAX_OUTPUT_CHARS:
                     yield f"event: chunk\ndata: {json.dumps({'chunk': '... [TRUNCATED]'})}\n\n"
-                    proc.kill()
+                    _stop_tree(proc)
                     break
                 yield f"event: chunk\ndata: {json.dumps({'chunk': text})}\n\n"
 
@@ -781,7 +801,7 @@ async def run_stream(
             yield f"event: error\ndata: {json.dumps({'error': str(exc), 'latency_ms': dur_ms})}\n\n"
         finally:
             _in_flight -= 1
-            _active_processes.pop(stream_id, None)
+            _stop_tree(_active_processes.pop(stream_id, None))
             _sem.release()
             shutil.rmtree(run_dir, ignore_errors=True)
 
@@ -863,11 +883,7 @@ async def cancel_job(
 
     job["status"] = JobStatus.CANCELLED
     proc = _active_processes.get(job_id)
-    if proc:
-        try:
-            proc.kill()
-        except ProcessLookupError:
-            pass
+    _stop_tree(proc)
     return {"ok": True, "job_id": job_id, "status": JobStatus.CANCELLED}
 
 
